@@ -20,7 +20,7 @@ except NameError:
     _STRING_TYPES = (str,)
 
 _DEVICE_RE = re.compile(r'^/dev/(?:sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+)$')
-_RAID_RE = re.compile(r'^/dev/md/(?:[a-zA-Z0-9_.-]{1,64}|[0-9]+)$')
+_RAID_RE = re.compile(r'^/dev/md(?:/[a-zA-Z0-9_.-]{1,64}|[0-9]+)$')
 _NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$')
 _RAID_LEVELS = {
     '0': 2,
@@ -236,30 +236,116 @@ def stop_raid(session, args):
     return json.dumps({'raid': raid, 'stopped': True})
 
 
-# returns {"raid": {"State": "clean", (...)},
-#     "volumes": [["0", "8", "0", "0", "active sync", "/dev/sda"], (...)]}
+def _parse_raid_detail(device, output):
+    lines = [line.strip() for line in _as_text(output).splitlines() if line.strip()]
+    details = {}
+    volumes = []
+    reading_volumes = False
+
+    for line in lines:
+        if line.startswith('Number') and 'RaidDevice' in line:
+            reading_volumes = True
+            continue
+        if reading_volumes:
+            fields = re.split(r'\s{2,}', line)
+            if len(fields) < 5:
+                continue
+            status = fields[4]
+            component = fields[5] if len(fields) > 5 else None
+            healthy = status in ('active sync', 'spare')
+            volumes.append({
+                'number': fields[0],
+                'major': fields[1],
+                'minor': fields[2],
+                'raidDevice': fields[3],
+                'state': status,
+                'device': component,
+                'healthy': healthy,
+            })
+        elif ' : ' in line:
+            key, value = line.split(' : ', 1)
+            details[key.strip()] = value.strip()
+
+    raid_devices = int(details.get('Raid Devices', '0'))
+    active_devices = int(details.get('Active Devices', '0'))
+    failed_devices = int(details.get('Failed Devices', '0'))
+    state = details.get('State', '').lower()
+    healthy = (
+        state in ('clean', 'active')
+        and raid_devices > 0
+        and active_devices == raid_devices
+        and failed_devices == 0
+        and all(volume['healthy'] for volume in volumes)
+    )
+
+    return {
+        'device': device,
+        'raid': details,
+        'volumes': volumes,
+        'healthy': healthy,
+    }
+
+
+@error_wrapped
+def remove_disk(session, args):
+    raid = args.get('raid', '')
+    device = args.get('device', '')
+    _validate_raid(raid)
+    _validate_device(device)
+
+    with OperationLocker():
+        result = run_command(['mdadm', '--detail', raid])
+        array = _parse_raid_detail(raid, result['stdout'])
+        member = next((volume for volume in array['volumes'] if volume['device'] == device), None)
+        if member is None:
+            raise ValueError('Disk is not a member of this RAID array')
+        if member['state'] not in ('faulty', 'spare'):
+            raise ValueError('Only failed or spare disks can be removed')
+        run_command(['mdadm', '--manage', raid, '--remove', device])
+
+    return json.dumps({'raid': raid, 'removed': device})
+
+
 @error_wrapped
 def check_raid_pool(session, args):
-    device = '/dev/md127'
     with OperationLocker():
         try:
-            result = run_command(['mdadm', '--detail', device])
+            result = run_command(['mdadm', '--detail', '--scan'])
         except subprocess.CalledProcessError:
-            # No RAID
             return json.dumps({})
 
-        lines = [line.strip() for line in result['stdout'].splitlines()]
-        lines = [line for line in lines if len(line) > 0]
-        # remove first line ('/dev/md127:')
-        lines = lines[1:]
-        # look for the line 'Number   Major   Minor   RaidDevice State'
-        footer_index = next(i for i, line in enumerate(lines) if line.startswith('Number'))
-        # '1       8       16        1      active sync   /dev/sdb' -> ["1", "8", "16", "1", "active sync", "/dev/sdb"]
-        volumes = [[field.strip() for field in line.split('  ') if len(field.strip()) > 0] for line in
-                   lines[footer_index + 1:]]
-        # 'Version : 1.0' -> {"Version": "1.0"}
-        lines = dict([[element.strip() for element in line.split(' : ', 1)] for line in lines[0:footer_index]])
-        return json.dumps({'raid': lines, 'volumes': volumes})
+        devices = []
+        for line in _as_text(result['stdout']).splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == 'ARRAY' and _RAID_RE.match(fields[1]):
+                devices.append(fields[1])
+
+        arrays = []
+        for device in devices:
+            details = run_command(['mdadm', '--detail', device])
+            arrays.append(_parse_raid_detail(device, details['stdout']))
+
+        if not arrays:
+            return json.dumps({})
+
+        legacy_array = next((array for array in arrays if not array['healthy']), None)
+        if legacy_array is None:
+            legacy_array = next((array for array in arrays if array['device'] == '/dev/md127'), arrays[0])
+        return json.dumps({
+            'raid': legacy_array['raid'],
+            'volumes': [
+                [
+                    volume['number'],
+                    volume['major'],
+                    volume['minor'],
+                    volume['raidDevice'],
+                    volume['state'],
+                ] + ([volume['device']] if volume['device'] is not None else [])
+                for volume in legacy_array['volumes']
+            ],
+            'arrays': arrays,
+            'healthy': all(array['healthy'] for array in arrays),
+        })
 
 
 if __name__ == "__main__":
@@ -267,6 +353,7 @@ if __name__ == "__main__":
         'create_raid': create_raid,
         'add_disk': add_disk,
         'replace_disk': replace_disk,
+        'remove_disk': remove_disk,
         'stop_raid': stop_raid,
         'check_raid_pool': check_raid_pool
     })
